@@ -1,0 +1,11 @@
+{
+  "name": "agent-cleanup",
+  "owner": { "name": "agent-cleanup" },
+  "plugins": [
+    {
+      "name": "agent-cleanup",
+      "source": "./plugins/agent-cleanup",
+      "description": "Reclaim disk space from files AI coding agents leave behind, safely."
+    }
+  ]
+}
