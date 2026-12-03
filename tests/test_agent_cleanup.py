@@ -47,7 +47,8 @@ def age_tree(root: Path, when=OLD):
     for dirpath, dirnames, filenames in os.walk(root):
         for n in filenames + dirnames:
             try:
-                os.utime(os.path.join(dirpath, n), (when, when), follow_symlinks=False)
+                os.utime(os.path.join(dirpath, n), (when, when),
+                         **({"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}))
             except OSError:
                 pass
     os.utime(root, (when, when))
