@@ -2,8 +2,10 @@
 
 Run:  python3 -m unittest discover -s tests -v
 """
+import importlib.util
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,18 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "plugins/agent-cleanup/skills/clean/scripts/agent_cleanup.py"
+SYSTEM = platform.system()
+IS_MAC, IS_LINUX, IS_WIN = SYSTEM == "Darwin", SYSTEM == "Linux", SYSTEM == "Windows"
+UID_DIR = f"claude-{os.getuid()}" if hasattr(os, "getuid") else "claude-0"
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
+REAL_TRASH = bool(os.environ.get("AGENT_CLEANUP_REAL_TRASH_TESTS"))
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("agent_cleanup", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 OLD = time.time() - 10 * 86400
 RECENT = time.time() - 1 * 86400
 U1 = "11111111-1111-1111-1111-111111111111"
@@ -41,7 +55,7 @@ def age_tree(root: Path, when=OLD):
 
 class World:
     def __init__(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         t = Path(self.tmp.name).resolve()
         self.t = t
         self.home = t / "home"
@@ -100,9 +114,8 @@ class World:
         write(h / ".t3/userdata/logs/server.trace.ndjson")
         write(h / ".t3/userdata/logs/server.trace.ndjson.1")
         # Claude Code temp: one finished session, one active
-        uid = os.getuid()
-        self.sess_old = self.ptmp / f"claude-{uid}/-proj/{U1}"
-        self.sess_live = self.ptmp / f"claude-{uid}/-proj/{U2}"
+        self.sess_old = self.ptmp / UID_DIR / "-proj" / U1
+        self.sess_live = self.ptmp / UID_DIR / "-proj" / U2
         write(self.sess_old / "scratchpad/big.bin", "y" * 50_000)
         write(self.sess_live / "scratchpad/f.txt")
         write(self.ptmp / "claude-plugin-123-abc.zip")
@@ -112,34 +125,54 @@ class World:
         self.derived = h / "Library/Developer/Xcode/DerivedData/app-abc"
         write(self.device_support / "Symbols/dyld")
         write(self.derived / "Build/x.o")
+        # per-OS package cache + updater cache + an old Claude Code binary
+        self.npm_cache = (h / "AppData/Local/npm-cache/_cacache") if IS_WIN else (h / ".npm/_cacache")
+        cache_home = h / ("AppData/Local" if IS_WIN else "Library/Caches" if IS_MAC else ".cache")
+        self.updater = cache_home / "someapp-updater"
+        write(self.npm_cache / "index-v5/x")
+        write(self.updater / "pending/update.zip")
+        versions = h / ".local/share/claude/versions"
+        self.old_claude = versions / "1.0.0"
+        write(self.old_claude)
+        write(versions / "1.0.1")
         age_tree(self.t)
+        os.utime(versions / "1.0.1", (RECENT, RECENT))
         age_tree(self.wt_recent, RECENT)
         age_tree(self.main / ".git/worktrees/app-recent", RECENT)
         # live session: fresh transcript
         write(h / f".claude/projects/-proj/{U2}.jsonl", "{}")
 
-    def env(self):
-        return {**os.environ, "HOME": str(self.home), "AGENT_CLEANUP_TMP_ROOT": str(self.ptmp),
-                "AGENT_CLEANUP_TRASH": str(self.trash), "AGENT_CLEANUP_STATE": str(self.state),
-                "TMPDIR": str(self.tdir), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    def env(self, real_trash=False):
+        h = self.home
+        env = {**os.environ, "HOME": str(h), "USERPROFILE": str(h), "AGENT_CLEANUP_HOME": str(h),
+               "AGENT_CLEANUP_TMP_ROOT": str(self.ptmp), "AGENT_CLEANUP_STATE": str(self.state),
+               "AGENT_CLEANUP_TRASH": str(self.trash), "AGENT_CLEANUP_NO_DOCKER": "1",
+               "TMPDIR": str(self.tdir), "TEMP": str(self.tdir), "TMP": str(self.tdir),
+               "LOCALAPPDATA": str(h / "AppData/Local"), "APPDATA": str(h / "AppData/Roaming"),
+               "XDG_CACHE_HOME": str(h / ".cache"), "XDG_DATA_HOME": str(h / ".local/share"),
+               "XDG_CONFIG_HOME": str(h / ".config"), "PYTHONUTF8": "1"}
+        env.pop("CLAUDE_CODE_TMPDIR", None)
+        if real_trash:
+            env.pop("AGENT_CLEANUP_TRASH")
+        return env
 
-    def run(self, *args):
-        p = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.cwd, env=self.env(),
-                           capture_output=True, text=True)
+    def run(self, *args, real_trash=False):
+        p = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.cwd, env=self.env(real_trash),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         return p.returncode, p.stdout + p.stderr
 
-    def scan(self, mode):
+    def scan(self, mode, real_trash=False):
         out = self.state / f"plan-{mode}.json"
-        rc, text = self.run("scan", "--mode", mode, "--min-size-mb", "0", "--out", str(out))
+        rc, text = self.run("scan", "--mode", mode, "--min-size-mb", "0", "--out", str(out), real_trash=real_trash)
         assert rc == 0, text
-        return json.loads(out.read_text()), out
+        return json.loads(out.read_text(encoding="utf-8")), out
 
-    def apply(self, plan_path, *extra):
-        return self.run("apply", "--plan", str(plan_path), "--no-open", *extra)
+    def apply(self, plan_path, *extra, real_trash=False):
+        return self.run("apply", "--plan", str(plan_path), "--no-open", *extra, real_trash=real_trash)
 
     def last_log(self):
         logs = sorted((self.state / "logs").glob("*.json"))
-        return json.loads(logs[-1].read_text()), logs[-1]
+        return json.loads(logs[-1].read_text(encoding="utf-8")), logs[-1]
 
 
 def paths(plan, cat=None):
@@ -192,7 +225,7 @@ class ScanTests(unittest.TestCase):
 
     def test_agent_data_never_in_plan(self):
         for p in paths(self.worktrees):
-            self.assertNotIn("/.claude/", p + "/")
+            self.assertNotIn(f"{os.sep}.claude{os.sep}", p + os.sep)
             self.assertFalse(p.endswith("state.sqlite"))
             self.assertFalse(p.endswith("server.trace.ndjson"))
 
@@ -245,7 +278,7 @@ class ScanTests(unittest.TestCase):
     def test_preview_html_written(self):
         html = sorted((self.w.state / "reports").glob("*preview.html"))
         self.assertTrue(html)
-        text = html[-1].read_text()
+        text = html[-1].read_text(encoding="utf-8")
         self.assertIn("can be reclaimed", text)
         self.assertIn("class='dial'", text)
 
@@ -290,7 +323,7 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(status[by_path(plan, w.wt_clean / "node_modules")["id"]], "covered")
         self.assertGreater(log["reclaimed"], 50_000)
         html = sorted((w.state / "reports").glob("*.html"))
-        final = [h for h in html if "preview" not in h.name][-1].read_text()
+        final = [h for h in html if "preview" not in h.name][-1].read_text(encoding="utf-8")
         self.assertIn("reclaimed", final)
 
     def test_approved_dirty_worktree_moves(self):
@@ -302,7 +335,7 @@ class ApplyTests(unittest.TestCase):
         rc, text = w.apply(plan_path, "--yes", "--approve", wid, "--summaries", str(summ))
         self.assertEqual(rc, 0, text)
         self.assertFalse(w.wt_dirty.exists())
-        final = [h for h in sorted((w.state / "reports").glob("*.html")) if "preview" not in h.name][-1].read_text()
+        final = [h for h in sorted((w.state / "reports").glob("*.html")) if "preview" not in h.name][-1].read_text(encoding="utf-8")
         self.assertIn("Half-finished logging change", final)
 
     def test_skip_keeps_item(self):
@@ -337,14 +370,15 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue((w.main / "src/index.js").exists())
         self.assertTrue((w.home / ".claude/settings.json").exists())
 
+    @unittest.skipIf(IS_WIN, "Windows has no lsof or /proc; there the move itself fails while in use")
     def test_folder_with_running_process_is_skipped(self):
         w = self.w
-        proc = subprocess.Popen(["sleep", "60"], cwd=w.sess_old)
+        proc = subprocess.Popen(SLEEPER, cwd=w.sess_old)
         try:
             plan, plan_path = w.scan("working")
             self.assertNotIn(str(w.sess_old), paths(plan))
             hit = [s for s in plan["skipped"] if s["path"] == str(w.sess_old)]
-            self.assertTrue(hit and "sleep" in hit[0]["reason"], plan["skipped"])
+            self.assertTrue(hit and "running process" in hit[0]["reason"], plan["skipped"])
         finally:
             proc.kill()
             proc.wait()
@@ -352,7 +386,8 @@ class ApplyTests(unittest.TestCase):
     def test_process_started_after_scan_blocks_move(self):
         w = self.w
         plan, plan_path = w.scan("working")
-        proc = subprocess.Popen(["sleep", "60"], cwd=w.sess_old)
+        proc = subprocess.Popen(SLEEPER, cwd=w.sess_old)
+        time.sleep(1)
         try:
             rc, text = w.apply(plan_path, "--yes")
             self.assertEqual(rc, 0, text)
@@ -361,6 +396,7 @@ class ApplyTests(unittest.TestCase):
             proc.kill()
             proc.wait()
 
+    @unittest.skipUnless(IS_MAC, "Xcode data is macOS only")
     def test_full_mode_device_support_needs_ok(self):
         w = self.w
         plan, _ = w.scan("full")
@@ -382,11 +418,14 @@ class ApplyTests(unittest.TestCase):
     def test_apply_category_filter(self):
         w = self.w
         plan, plan_path = w.scan("full")
-        rc, text = w.apply(plan_path, "--yes", "--categories", "agent-temp,xcode")
+        rc, text = w.apply(plan_path, "--yes", "--categories", "agent-temp,pkg-cache" + (",xcode" if IS_MAC else ""))
         self.assertEqual(rc, 0, text)
         self.assertFalse(w.sess_old.exists())
-        self.assertFalse(w.derived.exists())
-        self.assertTrue(w.device_support.exists())                 # needs its own OK
+        self.assertFalse(w.npm_cache.exists())
+        self.assertTrue(w.updater.exists())                        # updates not selected
+        if IS_MAC:
+            self.assertFalse(w.derived.exists())
+            self.assertTrue(w.device_support.exists())             # needs its own OK
         self.assertTrue((w.wt_clean / "node_modules").exists())
         self.assertTrue((w.ptmp / "claude-plugin-123-abc.zip").exists())
 
@@ -425,6 +464,203 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertTrue((w.wt_clean / "src/index.js").exists())
         self.assertTrue((w.sess_old / "scratchpad/big.bin").exists())
+
+
+class StoragePointTests(unittest.TestCase):
+    """Full mode finds the per-OS cache locations."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = World()
+        cls.full, _ = cls.w.scan("full")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.w.tmp.cleanup()
+
+    def test_package_cache_found(self):
+        self.assertIn(str(self.w.npm_cache), paths(self.full, "pkg-cache"))
+
+    def test_updater_cache_found(self):
+        self.assertIn(str(self.w.updater), paths(self.full, "updates"))
+
+    def test_old_claude_binary_found_newest_kept(self):
+        got = paths(self.full, "claude-versions")
+        self.assertIn(str(self.w.old_claude), got)
+        self.assertNotIn(str(self.w.old_claude.with_name("1.0.1")), got)
+
+
+class EmptyTrashTests(unittest.TestCase):
+    def setUp(self):
+        self.w = World()
+
+    def tearDown(self):
+        self.w.tmp.cleanup()
+
+    def _applied(self):
+        w = self.w
+        plan, plan_path = w.scan("worktrees")
+        rc, text = w.apply(plan_path, "--yes")
+        self.assertEqual(rc, 0, text)
+        return w.last_log()
+
+    def test_check_and_refuse_without_yes(self):
+        w = self.w
+        log, log_path = self._applied()
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--check")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("still in the Trash", text)
+        rc, text = w.run("empty-trash", "--log", str(log_path))
+        self.assertEqual(rc, 2)
+        self.assertTrue(any(w.trash.iterdir()))
+
+    def test_empties_only_this_runs_items_and_updates_report(self):
+        w = self.w
+        unrelated = w.trash / "something-you-deleted.txt"
+        write(unrelated, "keep me")
+        log, log_path = self._applied()
+        moved = [Path(m["to"]) for r in log["results"] for m in r.get("moves", [])]
+        self.assertTrue(moved and all(m.exists() for m in moved))
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(any(m.exists() for m in moved))
+        self.assertTrue(unrelated.exists())
+        log2 = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertEqual(log2["emptied"]["scope"], "run")
+        self.assertIn("free on disk now", Path(log2["report_path"]).read_text(encoding="utf-8"))
+
+    def test_never_deletes_outside_the_trash(self):
+        w = self.w
+        log, log_path = self._applied()
+        log["results"][0]["moves"] = [{"from": "x", "to": str(w.main)},
+                                      {"from": "y", "to": str(w.trash / ".." / "home")}]
+        log_path.write_text(json.dumps(log), encoding="utf-8")
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--yes")
+        self.assertTrue((w.main / "src/index.js").exists())
+        self.assertTrue((w.home / ".claude/settings.json").exists())
+
+    def test_empty_all(self):
+        w = self.w
+        write(w.trash / "old.txt", "x")
+        rc, text = w.run("empty-trash", "--all", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(list(w.trash.iterdir()), [])
+
+
+class RecycleInfoTests(unittest.TestCase):
+    def test_parse_windows_recycle_info_v2(self):
+        mod = load_module()
+        path = "C:\\Users\\me\\proj\\node_modules"
+        data = (2).to_bytes(8, "little") + (1234).to_bytes(8, "little") + (99).to_bytes(8, "little") \
+            + (len(path) + 1).to_bytes(4, "little") + (path + "\0").encode("utf-16-le")
+        self.assertEqual(mod.parse_recycle_info(data), (path, 1234, 99))
+
+    def test_parse_windows_recycle_info_v1(self):
+        mod = load_module()
+        path = "D:\\tmp\\x"
+        data = (1).to_bytes(8, "little") + (5).to_bytes(8, "little") + (7).to_bytes(8, "little") \
+            + path.encode("utf-16-le").ljust(520, b"\0")
+        self.assertEqual(mod.parse_recycle_info(data)[0], path)
+
+
+@unittest.skipUnless(IS_LINUX, "freedesktop Trash is Linux")
+class FreedesktopTrashTests(unittest.TestCase):
+    """Uses the real freedesktop code path, pointed at a fake $XDG_DATA_HOME."""
+
+    def setUp(self):
+        self.w = World()
+        self.trash = self.w.home / ".local/share/Trash"
+
+    def tearDown(self):
+        self.w.tmp.cleanup()
+
+    def test_move_restore_and_empty(self):
+        w = self.w
+        plan, plan_path = w.scan("working", real_trash=True)
+        rc, text = w.apply(plan_path, "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(w.sess_old.exists())
+        log, log_path = w.last_log()
+        rec = next(m for r in log["results"] for m in r["moves"] if m["from"] == str(w.sess_old))
+        self.assertEqual(Path(rec["to"]).parent, self.trash / "files")
+        info = Path(rec["info"]).read_text(encoding="utf-8")
+        self.assertIn("[Trash Info]", info)
+        self.assertIn("Path=" + str(w.sess_old), info)
+        self.assertIn("DeletionDate=", info)
+        rc, text = w.run("restore", "--log", str(log_path), real_trash=True)
+        self.assertTrue(w.sess_old.exists(), text)
+        self.assertFalse(Path(rec["info"]).exists())
+        plan, plan_path = w.scan("working", real_trash=True)
+        w.apply(plan_path, "--yes", real_trash=True)
+        log, log_path = w.last_log()
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(list((self.trash / "files").iterdir()), [])
+        self.assertEqual(list((self.trash / "info").iterdir()), [])
+
+
+@unittest.skipUnless(IS_MAC, "macOS Trash")
+class MacTrashTests(unittest.TestCase):
+    """The macOS backend, pointed at the fake home's ~/.Trash."""
+
+    def setUp(self):
+        self.w = World()
+
+    def tearDown(self):
+        self.w.tmp.cleanup()
+
+    def test_move_and_empty_run_items(self):
+        w = self.w
+        plan, plan_path = w.scan("working", real_trash=True)
+        rc, text = w.apply(plan_path, "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        log, log_path = w.last_log()
+        rec = next(m for r in log["results"] for m in r["moves"] if m["from"] == str(w.sess_old))
+        self.assertEqual(Path(rec["to"]).parent, w.home / ".Trash")
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(Path(rec["to"]).exists())
+
+
+@unittest.skipUnless(IS_WIN and REAL_TRASH, "real Windows Recycle Bin (set AGENT_CLEANUP_REAL_TRASH_TESTS=1)")
+class WindowsRecycleBinTests(unittest.TestCase):
+    def setUp(self):
+        self.w = World()
+
+    def tearDown(self):
+        self.w.tmp.cleanup()
+
+    def test_recycle_restore_and_empty(self):
+        w = self.w
+        plan, plan_path = w.scan("working", real_trash=True)
+        rc, text = w.apply(plan_path, "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(w.sess_old.exists(), text)
+        log, log_path = w.last_log()
+        rec = next(m for r in log["results"] for m in r["moves"] if m["from"] == str(w.sess_old))
+        self.assertIn("$Recycle.Bin", rec["to"], rec)
+        self.assertTrue(Path(rec["to"]).exists())
+        rc, text = w.run("restore", "--log", str(log_path), real_trash=True)
+        self.assertTrue(w.sess_old.exists(), text)
+        plan, plan_path = w.scan("working", real_trash=True)
+        w.apply(plan_path, "--yes", real_trash=True)
+        log, log_path = w.last_log()
+        rec = next(m for r in log["results"] for m in r["moves"] if m["from"] == str(w.sess_old))
+        rc, text = w.run("empty-trash", "--log", str(log_path), "--yes", real_trash=True)
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(Path(rec["to"]).exists())
+
+    def test_busy_folder_is_not_recycled(self):
+        w = self.w
+        plan, plan_path = w.scan("working", real_trash=True)
+        proc = subprocess.Popen(SLEEPER, cwd=w.sess_old)
+        time.sleep(1)
+        try:
+            rc, text = w.apply(plan_path, "--yes", real_trash=True)
+            self.assertTrue((w.sess_old / "scratchpad/big.bin").exists(), text)
+        finally:
+            proc.kill()
+            proc.wait()
 
 
 if __name__ == "__main__":

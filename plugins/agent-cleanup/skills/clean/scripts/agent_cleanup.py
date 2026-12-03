@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """agent-cleanup: find the files AI coding agents leave behind and move them to the Trash.
 
+Works on macOS (~/.Trash), Linux (freedesktop Trash, ~/.local/share/Trash) and Windows (Recycle Bin).
+
 Subcommands
-  scan     Build a plan (a dry run). Nothing is moved. Writes plan JSON + a preview HTML report.
-  apply    Move the confirmed plan items to the Trash. Writes a log JSON + the final HTML report.
-  restore  Move the items of an earlier run back out of the Trash.
+  scan         Build a plan (a dry run). Nothing is moved. Writes plan JSON + a preview HTML report.
+  apply        Move the confirmed plan items to the Trash. Writes a log JSON + the final HTML report.
+  restore      Move the items of an earlier run back out of the Trash.
+  empty-trash  Permanently delete what a run moved to the Trash (--log), or empty the whole Trash (--all).
 
 Safety model (enforced here, not left to the caller):
-  * Nothing is ever deleted. Items are renamed into the Trash, and every move is logged so it
+  * Nothing is deleted by scan/apply. Items are moved to the Trash, and every move is logged so it
     can be undone with `restore`. The one exception is the Docker build cache in `full` mode,
-    which can only be cleared with `docker builder prune`.
+    which can only be cleared with `docker builder prune`. Permanent deletion only happens through
+    `empty-trash --yes`, and only for paths that are inside the Trash.
   * Main repo checkouts are never touched, nor is anything inside them except linked worktrees.
   * Your own agent data is never touched: ~/.claude, ~/.codex, T3 user data (except rotated
-    logs), ~/Library/Application Support, credentials and config folders.
-  * Worktrees and scratch clones with uncommitted changes, untracked files, stashes or commits
-    that exist nowhere else are only moved if their id is passed to `apply --approve`.
-  * The current working directory, any --exclude path, and anything an agent session touched
-    within the active window (default 2h) is skipped.
+    logs), app data folders, credentials and config folders.
+  * Worktrees and folders with work that exists nowhere else only move if their id is passed to
+    `apply --approve`.
+  * The current working directory, any --exclude path, anything a running process holds open, and
+    anything an agent session touched within the active window (default 2h) is skipped.
   * `apply` refuses to run without --yes, refuses plans older than one hour, and re-checks every
-    item (protection rules + git state fingerprint) right before moving it.
+    item (protection rules + in-use + git state fingerprint) right before moving it.
 """
 from __future__ import annotations
 
@@ -28,40 +32,45 @@ import hashlib
 import html
 import json
 import os
+import platform
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+SYSTEM = platform.system()  # "Darwin" | "Linux" | "Windows"
+IS_MAC, IS_LINUX, IS_WIN = SYSTEM == "Darwin", SYSTEM == "Linux", SYSTEM == "Windows"
 MODES = ["working", "worktrees", "full"]
 PLAN_MAX_AGE_S = 3600
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ROTATED_LOG_RE = re.compile(r"\.\d+$")
 
 DEFAULT_REPO_ROOTS = [
-    "Documents/GitHub", "Developer", "Projects", "projects", "code", "Code",
-    "src", "dev", "repos", "workspace", "work",
+    "Documents/GitHub", "Developer", "Projects", "projects", "code", "Code", "src", "dev",
+    "repos", "workspace", "work", "git", "GitHub", "source/repos",
 ]
 
 # category -> (label, minimum mode, one-line description)
 CATEGORIES = {
     "agent-temp": ("Agent session temp folders", "working",
-                   "Claude Code per-session scratchpads and task output in /private/tmp"),
+                   "Claude Code per-session scratchpads and task output in its temp folder (claude-<uid>)"),
     "build-output": ("Build output in worktrees & scratch", "working",
                      "node_modules, target, .next, dist… inside agent worktrees and scratch folders"),
     "logs": ("Rotated agent logs", "working", "Old rotated T3 trace logs"),
-    "plugin-zips": ("Plugin download leftovers", "working", "claude-plugin-*.zip files in /private/tmp"),
-    "tool-temp": ("Tool temp folders", "working", "Jest and Node compile caches in $TMPDIR"),
+    "plugin-zips": ("Plugin download leftovers", "working", "claude-plugin-*.zip files in the temp folder"),
+    "tool-temp": ("Tool temp folders", "working", "Jest and Node compile caches in the system temp folder"),
     "worktree": ("Git worktrees", "worktrees", "Linked git worktrees (main checkouts are never touched)"),
     "scratch": ("T3 scratch folders", "worktrees", "Per-thread scratch folders under ~/.t3/scratch"),
-    "xcode": ("Xcode build data", "full", "DerivedData and device support files Xcode re-creates"),
+    "xcode": ("Xcode build data", "full", "DerivedData and device support files Xcode re-creates (macOS)"),
     "updates": ("App update downloads", "full", "Auto-updater caches for Codex, Claude, T3, Cursor…"),
-    "pkg-cache": ("Package manager caches", "full", "npm, bun, uv, pnpm, yarn download caches"),
+    "pkg-cache": ("Package manager caches", "full", "npm, bun, uv, pnpm, yarn, pip download caches"),
     "claude-versions": ("Old Claude Code binaries", "full", "Previous Claude Code versions"),
     "docker": ("Docker build cache", "full", "Cleared with `docker builder prune` (cannot go to Trash)"),
 }
@@ -73,7 +82,7 @@ BUILD_ALWAYS = {
 BUILD_IF_IGNORED = {"dist", "build", "out", "coverage", ".cache", ".build", ".output"}
 WALK_SKIP = {".git", ".hg", ".svn"}
 BUILD_NAMES = BUILD_ALWAYS | BUILD_IF_IGNORED | {"target", ".venv", "venv", "Pods", "__pycache__"}
-JUNK_NAMES = {".DS_Store", ".eslintcache", "xcuserdata", ".idea", ".vscode", "Thumbs.db", ".swiftpm",
+JUNK_NAMES = {".DS_Store", ".eslintcache", "xcuserdata", ".idea", ".vscode", "Thumbs.db", "desktop.ini", ".swiftpm",
               "Package.resolved", "Cache", "Code Cache", "GPUCache", "Cache_Data", "ShaderCache", "GrShaderCache",
               "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache"}
 JUNK_SUFFIXES = (".log", ".tsbuildinfo", ".pyc")
@@ -90,8 +99,9 @@ CONFIRM_DETAIL = {
 
 def run(cmd, cwd=None, timeout=60):
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout.strip()
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+        return p.returncode, (p.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired) as e:
         return 999, str(e)
 
@@ -109,6 +119,14 @@ def overlaps(a: Path, b: Path) -> bool:
     return inside(a, b) or inside(b, a)
 
 
+def dedupe(paths) -> list[Path]:
+    out = []
+    for p in paths:
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def human(n: float) -> str:
     n = float(n)
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -118,18 +136,65 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+def is_link(entry_or_path) -> bool:
+    """Symlink or (on Windows) a junction — never followed, never moved."""
+    p = entry_or_path if isinstance(entry_or_path, str) else os.fspath(entry_or_path)
+    if os.path.islink(p):
+        return True
+    isj = getattr(os.path, "isjunction", None)
+    return bool(isj and isj(p))
+
+
+def tree_size(p) -> int:
+    total, stack = 0, [os.fspath(p)]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if is_link(e.path):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        total += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
+    return total
+
+
 def size_of(p: Path) -> int:
     try:
         st = os.lstat(p)
     except OSError:
         return 0
     if not stat.S_ISDIR(st.st_mode):
-        return st.st_blocks * 512
-    rc, out = run(["du", "-sk", str(p)], timeout=900)
-    try:
-        return int(out.split()[0]) * 1024
-    except (ValueError, IndexError):
-        return 0
+        return (getattr(st, "st_blocks", 0) * 512) or st.st_size
+    if not IS_WIN and shutil.which("du"):
+        rc, out = run(["du", "-sk", str(p)], timeout=900)
+        try:
+            return int(out.split()[0]) * 1024
+        except (ValueError, IndexError):
+            pass
+    return tree_size(p)
+
+
+def remove_tree(p: Path):
+    """Permanent delete (only ever called on paths verified to be inside the Trash)."""
+    if os.path.isdir(p) and not is_link(p):
+        def onerror(func, path, exc):
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                func(path)
+            except OSError:
+                pass
+        shutil.rmtree(p, onerror=onerror)
+    else:
+        os.unlink(p)
 
 
 def newest_mtime(p: Path, depth: int = 1) -> float:
@@ -156,7 +221,7 @@ def newest_mtime(p: Path, depth: int = 1) -> float:
 
 
 def encode_cwd(p: Path) -> str:
-    """How Claude Code names a project folder in ~/.claude/projects and /private/tmp/claude-<uid>."""
+    """How Claude Code names a project folder in ~/.claude/projects and its temp folder."""
     return re.sub(r"[^A-Za-z0-9]", "-", str(p))
 
 
@@ -165,19 +230,329 @@ def disk(path: Path):
     return {"total": u.total, "free": u.free, "used": u.used}
 
 
+def open_in_browser(path: Path):
+    try:
+        if IS_MAC:
+            run(["open", str(path)], timeout=20)
+        elif IS_WIN:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def trash_name(p: Path) -> str:
+    return f"{p.parent.name}-{p.name}" if p.parent.name else p.name
+
+
+def unique_in(folder: Path, base: str) -> Path:
+    target, n = folder / base, 1
+    while target.exists() or target.is_symlink():
+        n += 1
+        target = folder / f"{base} {time.strftime('%H.%M.%S')} {n}"
+    return target
+
+
+# --------------------------------------------------------------------------------------------
+# Trash backends: macOS ~/.Trash, freedesktop Trash (Linux), Windows Recycle Bin.
+# move() returns a record {"from", "to", "info"?} that restore()/purge() understand.
+
+class DirTrash:
+    """A plain folder (macOS ~/.Trash, or AGENT_CLEANUP_TRASH in tests). Items are renamed in."""
+    label = "Trash"
+
+    def __init__(self, root: Path, system: bool = False):
+        self.root, self.system = root, system
+
+    def locations(self) -> list[Path]:
+        return [self.root]
+
+    def is_trash_path(self, p: Path) -> bool:
+        return p.parent == self.root  # we only ever put items at the top level
+
+    def move(self, p: Path) -> dict:
+        self.root.mkdir(parents=True, exist_ok=True)
+        target = unique_in(self.root, trash_name(p))
+        try:
+            os.rename(p, target)
+            return {"from": str(p), "to": str(target)}
+        except OSError as e:
+            # Different volume on macOS: let the system put it in that volume's Trash.
+            if self.system and IS_MAC and e.errno == errno.EXDEV and shutil.which("trash"):
+                rc, out = run(["trash", str(p)], timeout=600)
+                if rc == 0:
+                    return {"from": str(p), "to": "(system Trash on the item's own volume)"}
+                raise OSError(f"trash command failed: {out}")
+            raise
+
+    def empty_all(self) -> tuple[bool, str]:
+        if self.system and IS_MAC:
+            rc, out = run(["osascript", "-e", 'tell application "Finder" to empty trash'], timeout=120)
+            if rc == 0:
+                return True, "Finder emptied the Trash."
+            if "-1743" in out or "not allowed" in out.lower():
+                return False, ("macOS blocked it: allow this app to control Finder in System Settings → "
+                               "Privacy & Security → Automation, or empty the Trash from the Dock.")
+            if rc == 999:
+                return False, "Finder didn't answer — macOS is probably showing a permission prompt. Allow it, then try again."
+            return False, f"Finder couldn't empty the Trash: {out or rc}"
+        for e in safe_iterdir(self.root):
+            remove_tree(e)
+        return True, f"Emptied {self.root}."
+
+    def size_all(self) -> int | None:
+        try:
+            list(os.scandir(self.root))
+        except OSError:
+            return None  # macOS privacy protection: the Trash can't be listed without Full Disk Access
+        return size_of(self.root)
+
+    def empty_all_note(self) -> str:
+        if self.system and IS_MAC:
+            return "Asks Finder to empty the Trash; macOS asks once for permission to control Finder."
+        return ""
+
+
+class FreedesktopTrash:
+    """The XDG Trash spec used by GNOME, KDE, Xfce…: $XDG_DATA_HOME/Trash/{files,info}."""
+    label = "Trash"
+
+    def __init__(self, data_home: Path):
+        self.home_trash = data_home / "Trash"
+        self.data_home = data_home
+        self.used: list[Path] = [self.home_trash]
+
+    def locations(self) -> list[Path]:
+        return self.used
+
+    def is_trash_path(self, p: Path) -> bool:
+        files = p.parent
+        if files.name != "files":
+            return False
+        base = files.parent
+        return base == self.home_trash or base.name.startswith(".Trash-") or base.parent.name == ".Trash"
+
+    def _trash_for(self, p: Path) -> tuple[Path, Path | None]:
+        self.data_home.mkdir(parents=True, exist_ok=True)
+        dev = os.lstat(p).st_dev
+        if dev == os.stat(self.data_home).st_dev:
+            return self.home_trash, None
+        top = p
+        while top.parent != top and os.lstat(top.parent).st_dev == dev:
+            top = top.parent
+        trash = top / f".Trash-{os.getuid()}"
+        if trash not in self.used:
+            self.used.append(trash)
+        return trash, top
+
+    def move(self, p: Path) -> dict:
+        trash, topdir = self._trash_for(p)
+        files, info = trash / "files", trash / "info"
+        for d in (trash, files, info):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base, n = p.name, 1
+        while True:
+            name = base if n == 1 else f"{base}.{n}"
+            info_path = info / f"{name}.trashinfo"
+            if not (files / name).exists():
+                try:
+                    fd = os.open(info_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    break
+                except FileExistsError:
+                    pass
+            n += 1
+        orig = os.path.relpath(p, topdir) if topdir else str(p)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"[Trash Info]\nPath={quote(orig, safe='/')}\nDeletionDate={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+        try:
+            os.rename(p, files / name)
+        except OSError:
+            info_path.unlink()
+            raise
+        return {"from": str(p), "to": str(files / name), "info": str(info_path)}
+
+    def empty_all(self) -> tuple[bool, str]:
+        if shutil.which("gio"):
+            rc, out = run(["gio", "trash", "--empty"], timeout=600)
+            if rc == 0:
+                return True, "Emptied the Trash (gio trash --empty)."
+        for sub in ("files", "info", "expunged"):
+            for e in safe_iterdir(self.home_trash / sub):
+                remove_tree(e)
+        return True, f"Emptied {self.home_trash}."
+
+    def size_all(self) -> int | None:
+        return size_of(self.home_trash / "files") if (self.home_trash / "files").exists() else 0
+
+    def empty_all_note(self) -> str:
+        return ""
+
+
+def parse_recycle_info(data: bytes) -> tuple[str, int, int]:
+    """Parse a Windows Recycle Bin $I file -> (original path, size, FILETIME of deletion)."""
+    version = int.from_bytes(data[0:8], "little")
+    size = int.from_bytes(data[8:16], "little")
+    filetime = int.from_bytes(data[16:24], "little")
+    if version >= 2:
+        n = int.from_bytes(data[24:28], "little")
+        path = data[28:28 + 2 * n].decode("utf-16-le", errors="replace")
+    else:
+        path = data[24:24 + 520].decode("utf-16-le", errors="replace")
+    return path.split("\x00")[0], size, filetime
+
+
+class WindowsRecycleBin:
+    """Windows Recycle Bin through the Shell API (undoable). Items land in <drive>\\$Recycle.Bin\\<SID>."""
+    label = "Recycle Bin"
+
+    def locations(self) -> list[Path]:
+        return []
+
+    def is_trash_path(self, p: Path) -> bool:
+        return p.name.startswith("$R") and any(part.lower() == "$recycle.bin" for part in p.parts)
+
+    @staticmethod
+    def _shell_delete(path: str) -> int:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+        FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
+        FOF_WANTNUKEWARNING = 0x4000  # if it's too big for the Recycle Bin, warn instead of silently deleting
+        op = SHFILEOPSTRUCTW(None, FO_DELETE, path + "\0", None,
+                             FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING,
+                             False, None, None)
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return -1 if op.fAnyOperationsAborted else rc
+
+    @staticmethod
+    def _find(p: Path, since: float) -> tuple[str, str] | None:
+        bin_root = Path(p.anchor) / "$Recycle.Bin"
+        best = None
+        for sid in safe_iterdir(bin_root):
+            for f in safe_iterdir(sid):
+                if not f.name.startswith("$I"):
+                    continue
+                try:
+                    if f.stat().st_mtime < since:
+                        continue
+                    orig, _, _ = parse_recycle_info(f.read_bytes())
+                except OSError:
+                    continue
+                if os.path.normcase(orig) == os.path.normcase(str(p)):
+                    if best is None or f.stat().st_mtime > best[0]:
+                        best = (f.stat().st_mtime, f)
+        if not best:
+            return None
+        info = best[1]
+        return str(info.with_name("$R" + info.name[2:])), str(info)
+
+    def move(self, p: Path) -> dict:
+        # Renaming fails on Windows while any program has a file (or its working directory) inside,
+        # so a rename-and-back is a reliable "is anything using this?" probe before recycling.
+        probe = p.with_name(p.name + ".agent-cleanup-probe")
+        os.rename(p, probe)
+        try:
+            os.rename(probe, p)
+        except OSError as e:
+            raise OSError(f"in use; it was left at {probe}: {e}")
+        started = time.time() - 5
+        rc = self._shell_delete(str(p))
+        if rc != 0 or p.exists():
+            raise OSError(f"the Recycle Bin refused it (code {rc})")
+        found = self._find(p, started)
+        if not found:
+            return {"from": str(p), "to": "(Recycle Bin)"}
+        return {"from": str(p), "to": found[0], "info": found[1]}
+
+    def empty_all(self) -> tuple[bool, str]:
+        import ctypes
+        SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND = 0x1, 0x2, 0x4
+        rc = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND)
+        rc &= 0xFFFFFFFF
+        if rc in (0, 0x8000FFFF):  # S_OK, or E_UNEXPECTED when it was already empty
+            return True, "Emptied the Recycle Bin."
+        return False, f"Windows couldn't empty the Recycle Bin (HRESULT 0x{rc:08X})."
+
+    def size_all(self) -> int | None:
+        import ctypes
+
+        class SHQUERYRBINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint32), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+        info = SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        if ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) != 0:
+            return None
+        return int(info.i64Size)
+
+    def empty_all_note(self) -> str:
+        return ""
+
+
+def make_trash(home: Path, data_home: Path):
+    override = os.environ.get("AGENT_CLEANUP_TRASH")
+    if override:
+        return DirTrash(Path(override))
+    if IS_WIN:
+        return WindowsRecycleBin()
+    if IS_MAC:
+        return DirTrash(home / ".Trash", system=True)
+    return FreedesktopTrash(data_home)
+
+
+def safe_iterdir(p: Path):
+    try:
+        return sorted(p.iterdir())
+    except OSError:
+        return []
+
+
 # --------------------------------------------------------------------------------------------
 # context: where things live + protection rules
 
 class Ctx:
     def __init__(self, extra_roots=(), excludes=(), active_window_h=2.0, min_size_mb=1.0, recent_days=7.0):
-        self.home = Path(os.environ["HOME"]).resolve()
-        self.tmp_root = Path(os.environ.get("AGENT_CLEANUP_TMP_ROOT", "/private/tmp")).resolve()
-        self.claude_tmp = self.tmp_root / f"claude-{os.getuid()}"
-        self.trash = Path(os.environ.get("AGENT_CLEANUP_TRASH", self.home / ".Trash"))
-        self.state = Path(os.environ.get("AGENT_CLEANUP_STATE", self.home / ".agent-cleanup"))
-        td = os.environ.get("TMPDIR")
-        self.tmpdir = Path(td).resolve() if td else None
+        env = os.environ
+        self.home = Path(env.get("AGENT_CLEANUP_HOME") or Path.home()).resolve()
         h = self.home
+
+        # Per-OS data / cache / config homes.
+        if IS_WIN:
+            self.local = Path(env.get("LOCALAPPDATA") or h / "AppData" / "Local").resolve()
+            self.roaming = Path(env.get("APPDATA") or h / "AppData" / "Roaming").resolve()
+            self.cache_home = self.data_home = self.local
+            self.config_home = self.roaming
+        elif IS_MAC:
+            self.cache_home = h / "Library" / "Caches"
+            self.data_home = h / "Library" / "Application Support"
+            self.config_home = h / ".config"
+        else:
+            self.cache_home = Path(env.get("XDG_CACHE_HOME") or h / ".cache").resolve()
+            self.data_home = Path(env.get("XDG_DATA_HOME") or h / ".local" / "share").resolve()
+            self.config_home = Path(env.get("XDG_CONFIG_HOME") or h / ".config").resolve()
+
+        # Claude Code's temp root is $CLAUDE_CODE_TMPDIR, else /tmp (on Windows "\tmp" on the current
+        # drive), with a per-user folder named claude-<uid> (claude-0 on Windows, which has no uid).
+        self.uid_dir = f"claude-{os.getuid()}" if hasattr(os, "getuid") else "claude-0"
+        if env.get("AGENT_CLEANUP_TMP_ROOT"):
+            roots = [Path(env["AGENT_CLEANUP_TMP_ROOT"])]
+        else:
+            roots = [Path(env["CLAUDE_CODE_TMPDIR"])] if env.get("CLAUDE_CODE_TMPDIR") else []
+            if IS_WIN:
+                drives = [h.anchor, Path.cwd().anchor, env.get("SystemDrive", "C:") + "\\"]
+                roots += [Path(d) / "tmp" for d in drives if d]
+            else:
+                roots.append(Path("/tmp"))
+        self.tmp_roots = dedupe(r.resolve() for r in roots)
+        self.claude_tmps = [r / self.uid_dir for r in self.tmp_roots]
+        self.tmpdir = Path(tempfile.gettempdir()).resolve()
+        self.trash = make_trash(h, self.data_home)
+        self.state = Path(env.get("AGENT_CLEANUP_STATE") or h / ".agent-cleanup")
+
         self.repo_roots = [h / r for r in DEFAULT_REPO_ROOTS] + [Path(r).expanduser().resolve() for r in extra_roots]
         self.scratch_roots = [h / ".t3" / "scratch"]
         self.agent_wt_roots = [h / ".t3" / "worktrees", h / ".codex" / "worktrees", h / ".claude" / "worktrees"]
@@ -194,21 +569,58 @@ class Ctx:
         self.open_files: list[tuple[str, str, str]] | None = None  # (path, command, pid)
 
         # Never remove these, and never remove anything that contains them.
-        self.never_ancestor = [
-            Path("/"), h, self.tmp_root, self.claude_tmp, self.trash, self.state,
-            h / "Library", h / "Library" / "Caches", h / "Library" / "Developer", h / "Documents",
-            h / "Desktop", h / "Downloads", h / ".cache", h / ".npm", h / ".bun", h / ".local",
-            *self.repo_roots, *self.scratch_roots, *self.agent_wt_roots,
-        ]
-        if self.tmpdir:
-            self.never_ancestor.append(self.tmpdir)
-        # Never remove anything inside these.
+        self.never_ancestor = dedupe([
+            Path(h.anchor), h, *self.tmp_roots, *self.claude_tmps, self.tmpdir, self.state,
+            h / "Documents", h / "Desktop", h / "Downloads", h / ".cache", h / ".npm", h / ".bun",
+            h / ".local", h / ".local" / "share", self.cache_home, self.data_home, self.config_home,
+            *self.trash.locations(), *self.repo_roots, *self.scratch_roots, *self.agent_wt_roots,
+        ])
+        if IS_MAC:
+            self.never_ancestor += [h / "Library", h / "Library" / "Developer"]
+        if IS_LINUX:
+            self.never_ancestor += [Path("/var/tmp")]
+        if IS_WIN:
+            self.never_ancestor += [h / "AppData", self.local, self.roaming, h / "source"]
+        # Never remove anything inside these (unless it is inside an allowed area of its category).
         self.protected_subtrees = [
             h / ".claude", h / ".codex", h / ".t3" / "userdata", h / ".t3" / "tools",
-            h / "Library" / "Application Support", h / "Library" / "Mobile Documents",
-            h / ".ssh", h / ".aws", h / ".gnupg", h / ".config", h / ".kube", h / ".docker",
-            h / ".colima", h / "Library" / "Keychains",
+            h / ".ssh", h / ".aws", h / ".gnupg", h / ".kube", h / ".docker", h / ".colima", h / ".azure",
+            self.config_home,
         ]
+        if IS_MAC:
+            self.protected_subtrees += [self.data_home, h / "Library" / "Mobile Documents", h / "Library" / "Keychains"]
+        if IS_LINUX:
+            self.protected_subtrees += [self.data_home, h / ".mozilla", h / ".pki", h / ".var"]
+        if IS_WIN:
+            self.protected_subtrees += [self.roaming, self.local, h / "OneDrive"]
+
+    # ---- per-OS storage points ---------------------------------------------------------------
+    def pkg_caches(self) -> list[Path]:
+        h = self.home
+        if IS_WIN:
+            L = self.local
+            return [L / "npm-cache" / "_cacache", h / ".bun" / "install" / "cache", L / "uv" / "cache",
+                    L / "pnpm" / "store", L / "pnpm-cache", L / "Yarn" / "Cache", L / "pip" / "Cache"]
+        if IS_MAC:
+            c = self.cache_home
+            return [h / ".npm" / "_cacache", h / ".bun" / "install" / "cache", h / ".cache" / "uv", c / "uv",
+                    h / "Library" / "pnpm" / "store", c / "pnpm", c / "Yarn", c / "pip"]
+        c, d = self.cache_home, self.data_home
+        return [h / ".npm" / "_cacache", h / ".bun" / "install" / "cache", c / "uv", d / "pnpm" / "store",
+                c / "pnpm", c / "yarn", c / "pip"]
+
+    def updater_caches(self) -> list[Path]:
+        c = self.cache_home
+        out = sorted(c.glob("*-updater")) if c.is_dir() else []
+        if IS_MAC:
+            out += [c / "com.openai.codex" / "org.sparkle-project.Sparkle"] + (sorted(c.glob("*.ShipIt")) if c.is_dir() else [])
+        return out
+
+    def claude_versions_dirs(self) -> list[Path]:
+        dirs = [self.home / ".local" / "share" / "claude" / "versions"]
+        if IS_WIN:
+            dirs.append(self.local / "claude" / "versions")
+        return dirs
 
     # ---- discovery -------------------------------------------------------------------------
     def discover_repos(self):
@@ -226,20 +638,43 @@ class Ctx:
                 if wt["path"] != m:
                     wt["main"] = str(m)
                     self.linked[wt["path"]] = wt
-        agent_areas = self.scratch_roots + [self.claude_tmp]
+        agent_areas = self.scratch_roots + self.claude_tmps
         self.main_repos = sorted(m for m in mains if not any(inside(m, a) for a in agent_areas))
         self.scratch_clones = sorted(m for m in mains if any(inside(m, a) for a in agent_areas))
 
     # ---- activity ----------------------------------------------------------------------------
     def load_open_files(self):
-        """One lsof pass over the whole system; keep only files under the areas we might clean."""
+        """Which files/folders running programs hold open: lsof on macOS, /proc on Linux.
+        Windows has no cheap equivalent; there a move fails on its own while something is in use."""
         self.open_files = []
-        if not shutil.which("lsof"):
+        prefixes = tuple(str(r) + os.sep for r in dedupe([*self.tmp_roots, self.home, self.tmpdir]))
+        me = str(os.getpid())
+        if IS_LINUX and os.path.isdir("/proc"):
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit() or pid == me:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                        cmd = f.read().strip()
+                except OSError:
+                    continue
+                links = [f"/proc/{pid}/cwd"]
+                try:
+                    links += [f"/proc/{pid}/fd/{fd}" for fd in os.listdir(f"/proc/{pid}/fd")]
+                except OSError:
+                    pass
+                for link in links:
+                    try:
+                        target = os.readlink(link)
+                    except OSError:
+                        continue
+                    if target.startswith(prefixes):
+                        self.open_files.append((target, cmd, pid))
+            return
+        if IS_WIN or not shutil.which("lsof"):
             return
         rc, out = run(["lsof", "-n", "-P", "-w", "-F", "pcn"], timeout=120)
-        prefixes = tuple(str(r) + "/" for r in [self.tmp_root, self.home] + ([self.tmpdir] if self.tmpdir else []))
         pid = cmd = ""
-        me = str(os.getpid())
         for line in out.splitlines():
             tag, val = line[:1], line[1:]
             if tag == "p":
@@ -254,7 +689,7 @@ class Ctx:
             self.load_open_files()
         root = str(p)
         for path, cmd, pid in self.open_files:
-            if path == root or path.startswith(root + "/"):
+            if path == root or path.startswith(root + os.sep):
                 return f"open in a running process: {cmd} (pid {pid})"
         return None
 
@@ -304,17 +739,17 @@ class Ctx:
     def allowed_roots(self, cat: str) -> list[Path]:
         h = self.home
         return {
-            "agent-temp": [self.claude_tmp],
-            "plugin-zips": [self.tmp_root],
+            "agent-temp": self.claude_tmps,
+            "plugin-zips": dedupe([*self.tmp_roots, self.tmpdir]),
             "build-output": list(self.linked) + self.scratch_roots,
             "logs": [self.t3_logs],
-            "tool-temp": [self.tmpdir] if self.tmpdir else [],
+            "tool-temp": [self.tmpdir],
             "worktree": list(self.linked),
             "scratch": self.scratch_roots,
             "xcode": [h / "Library/Developer/Xcode/DerivedData", h / "Library/Developer/Xcode/iOS DeviceSupport"],
-            "updates": [h / "Library/Caches"],
-            "pkg-cache": [h / ".npm", h / ".bun/install", h / ".cache", h / "Library/pnpm", h / "Library/Caches"],
-            "claude-versions": [h / ".local/share/claude/versions"],
+            "updates": [self.cache_home],
+            "pkg-cache": dedupe(p.parent for p in self.pkg_caches()),
+            "claude-versions": self.claude_versions_dirs(),
         }.get(cat, [])
 
     def violation(self, p: Path, cat: str) -> str | None:
@@ -323,20 +758,30 @@ class Ctx:
             st = os.lstat(p)
         except OSError:
             return "no longer exists"
-        if stat.S_ISLNK(st.st_mode):
-            return "is a symlink"
+        if stat.S_ISLNK(st.st_mode) or is_link(p):
+            return "is a symlink or junction"
         for ex in self.excludes:
             if overlaps(p, ex):
                 return f"overlaps the current session / excluded path {ex}"
         for anc in self.never_ancestor:
             if inside(anc, p):
                 return f"would remove protected location {anc}"
+        allowed = self.allowed_roots(cat)
+        # Cache categories must be exactly a known cache folder, not just "somewhere in AppData/Library".
+        if cat == "updates" and p not in dedupe(self.updater_caches()):
+            return "not a known app-updater cache"
+        if cat == "pkg-cache" and p not in dedupe(self.pkg_caches()):
+            return "not a known package-manager cache"
+        if cat == "claude-versions" and p.parent not in self.claude_versions_dirs():
+            return "not inside a Claude Code versions folder"
         for sub in self.protected_subtrees:
             if inside(p, sub):
-                if cat == "logs" and inside(p, self.t3_logs) and ROTATED_LOG_RE.search(p.name):
-                    continue
+                if cat == "logs" and not (inside(p, self.t3_logs) and ROTATED_LOG_RE.search(p.name)):
+                    return f"inside protected folder {sub}"
                 if cat in ("worktree", "build-output") and any(inside(p, r) and p != r for r in self.agent_wt_roots):
                     continue  # agent worktree folders (e.g. ~/.codex/worktrees) are fair game
+                if any(inside(p, r) and p != r and inside(r, sub) for r in allowed):
+                    continue  # an allowed cache/temp area inside a protected folder (e.g. %LOCALAPPDATA%\npm-cache)
                 return f"inside protected folder {sub}"
         for repo in self.main_repos:
             if inside(repo, p):
@@ -373,7 +818,7 @@ def find_git_checkouts(root: Path, maxdepth: int) -> set[Path]:
             with os.scandir(d) as it:
                 for e in it:
                     if e.is_dir(follow_symlinks=False) and e.name not in WALK_SKIP and e.name != "node_modules" \
-                            and not (e.name.startswith(".") and depth > 0) and e.name != "Library":
+                            and not (e.name.startswith(".") and depth > 0) and e.name not in ("Library", "AppData"):
                         stack.append((Path(e.path), depth + 1))
         except OSError:
             pass
@@ -546,17 +991,11 @@ def item(cat, paths, reason, **kw):
     return d
 
 
-def safe_iterdir(p: Path):
-    try:
-        return sorted(p.iterdir())
-    except OSError:
-        return []
-
-
 def scan_agent_temp(ctx: Ctx, skipped):
     out = []
-    for proj in safe_iterdir(ctx.claude_tmp):
-        if not proj.is_dir() or proj.is_symlink():
+    projects = [proj for ct in ctx.claude_tmps for proj in safe_iterdir(ct)]
+    for proj in projects:
+        if not proj.is_dir() or is_link(proj):
             continue
         for sess in safe_iterdir(proj):
             if not sess.is_dir() or sess.is_symlink() or not UUID_RE.match(sess.name):
@@ -570,8 +1009,8 @@ def scan_agent_temp(ctx: Ctx, skipped):
 
 
 def scan_plugin_zips(ctx: Ctx, skipped):
-    zips = [z for z in ctx.tmp_root.glob("claude-plugin-*.zip") if z.is_file() and not z.is_symlink()
-            and z.stat().st_mtime < ctx.now - 3600]
+    zips = [z for root in ctx.allowed_roots("plugin-zips") if root.is_dir() for z in sorted(root.glob("claude-plugin-*.zip"))
+            if z.is_file() and not z.is_symlink() and z.stat().st_mtime < ctx.now - 3600]
     return [item("plugin-zips", zips, f"{len(zips)} leftover plugin download zip(s)")] if zips else []
 
 
@@ -645,7 +1084,7 @@ def find_build_dirs(root: Path, maxdepth=7) -> list[Path]:
 def scan_containers(ctx: Ctx, level: int, skipped):
     """Linked worktrees + scratch folders: whole-folder items (worktrees mode) and build output inside."""
     containers = []  # (path, category)
-    agent_areas = ctx.scratch_roots + [ctx.claude_tmp]
+    agent_areas = ctx.scratch_roots + ctx.claude_tmps
     for wt_path, wt in sorted(ctx.linked.items()):
         if any(inside(wt_path, a) for a in agent_areas):
             continue  # covered by the scratch / temp folder that holds it
@@ -699,51 +1138,47 @@ def scan_containers(ctx: Ctx, level: int, skipped):
 
 def scan_full(ctx: Ctx, skipped):
     h, out = ctx.home, []
-    for sub, why in [("Library/Developer/Xcode/DerivedData", "Xcode re-creates it on the next build"),
-                     ("Library/Developer/Xcode/iOS DeviceSupport", "Xcode re-downloads it when that device connects")]:
-        for d in safe_iterdir(h / sub):
-            if d.is_dir() and not d.is_symlink():
-                if ctx.recently_used(d) and "DerivedData" in sub:
-                    skipped.append({"path": str(d), "reason": "Xcode used it recently"})
-                    continue
-                if "DeviceSupport" in sub:
-                    out.append(item("xcode", [d], why, needs_confirm=True, confirm="costly",
-                                    risks=["Xcode copies this back from the phone the next time it's connected, "
-                                           "which takes several minutes"]))
-                else:
-                    out.append(item("xcode", [d], why))
-    caches = h / "Library/Caches"
-    upd = [caches / "com.openai.codex/org.sparkle-project.Sparkle", caches / "t3code-updater"]
-    upd += sorted(caches.glob("*.ShipIt")) if caches.is_dir() else []
-    for u in upd:
-        if u.exists() and not u.is_symlink():
-            busy = ctx.in_use(u)
-            if busy:
-                skipped.append({"path": str(u), "reason": f"in use: {busy}"})
-                continue
-            out.append(item("updates", [u], "App auto-updater download cache"))
-    for p in [h / ".npm/_cacache", h / ".bun/install/cache", h / ".cache/uv", h / "Library/pnpm/store",
-              caches / "Yarn", caches / "pnpm"]:
-        if p.exists() and not p.is_symlink():
-            busy = ctx.in_use(p)
-            if busy:
-                skipped.append({"path": str(p), "reason": f"in use: {busy}"})
-                continue
-            out.append(item("pkg-cache", [p], "Package manager download cache, refilled on next install"))
-    vers = h / ".local/share/claude/versions"
-    if vers.is_dir():
-        current = None
+
+    def add_unless_busy(cat, p, why):
+        if not p.exists() or is_link(p):
+            return
+        busy = ctx.in_use(p)
+        if busy:
+            skipped.append({"path": str(p), "reason": f"in use: {busy}"})
+            return
+        out.append(item(cat, [p], why))
+
+    if IS_MAC:
+        for sub, why in [("Library/Developer/Xcode/DerivedData", "Xcode re-creates it on the next build"),
+                         ("Library/Developer/Xcode/iOS DeviceSupport", "Xcode re-downloads it when that device connects")]:
+            for d in safe_iterdir(h / sub):
+                if d.is_dir() and not is_link(d):
+                    if ctx.recently_used(d) and "DerivedData" in sub:
+                        skipped.append({"path": str(d), "reason": "Xcode used it recently"})
+                        continue
+                    if "DeviceSupport" in sub:
+                        out.append(item("xcode", [d], why, needs_confirm=True, confirm="costly",
+                                        risks=["Xcode copies this back from the phone the next time it's connected, "
+                                               "which takes several minutes"]))
+                    else:
+                        out.append(item("xcode", [d], why))
+    for u in dedupe(ctx.updater_caches()):
+        add_unless_busy("updates", u, "App auto-updater download cache")
+    for p in dedupe(ctx.pkg_caches()):
+        add_unless_busy("pkg-cache", p, "Package manager download cache, refilled on next install")
+    for vers in ctx.claude_versions_dirs():
+        if not vers.is_dir():
+            continue
         exe = shutil.which("claude")
-        if exe:
-            current = Path(exe).resolve()
-        files = sorted((f for f in vers.iterdir() if not f.is_symlink()), key=lambda f: f.stat().st_mtime)
+        current = Path(exe).resolve() if exe else None
+        files = sorted((f for f in vers.iterdir() if not is_link(f)), key=lambda f: f.stat().st_mtime)
         keep = {files[-1]} if files else set()
         if current:
             keep.add(current)
         old = [f for f in files if f not in keep]
         if old:
             out.append(item("claude-versions", old, f"{len(old)} older Claude Code version(s); current and newest kept"))
-    if shutil.which("docker"):
+    if shutil.which("docker") and not os.environ.get("AGENT_CLEANUP_NO_DOCKER"):
         rc, outp = run(["docker", "system", "df", "--format", "{{json .}}"], timeout=20)
         if rc == 0:
             for line in outp.splitlines():
@@ -856,29 +1291,6 @@ def potential(items) -> int:
 # --------------------------------------------------------------------------------------------
 # applying
 
-def trash_name(p: Path) -> str:
-    return f"{p.parent.name}-{p.name}" if p.parent.name else p.name
-
-
-def move_to_trash(ctx: Ctx, p: Path) -> str:
-    ctx.trash.mkdir(parents=True, exist_ok=True)
-    base = trash_name(p)
-    target, n = ctx.trash / base, 1
-    while target.exists() or target.is_symlink():
-        n += 1
-        target = ctx.trash / f"{base} {time.strftime('%H.%M.%S')} {n}"
-    try:
-        os.rename(p, target)
-        return str(target)
-    except OSError as e:
-        if e.errno == errno.EXDEV and "AGENT_CLEANUP_TRASH" not in os.environ and shutil.which("trash"):
-            rc, out = run(["trash", str(p)], timeout=600)
-            if rc == 0:
-                return "(system Trash on the item's own volume)"
-            raise OSError(f"trash command failed: {out}")
-        raise
-
-
 def do_apply(ctx: Ctx, plan: dict, approve: set, skip: set, summaries: dict, allowed: set | None = None,
              check_only: bool = False):
     by_id = {it["id"]: it for it in plan["items"]}
@@ -938,8 +1350,7 @@ def do_apply(ctx: Ctx, plan: dict, approve: set, skip: set, summaries: dict, all
             continue
         try:
             for p in it["paths"]:
-                to = move_to_trash(ctx, Path(p))
-                r["moves"].append({"from": p, "to": to})
+                r["moves"].append(ctx.trash.move(Path(p)))
             r["status"], r["freed"] = "trashed", it["size"]
         except OSError as e:
             r["status"], r["detail"] = ("trashed" if r["moves"] else "failed"), f"error: {e}"
@@ -951,7 +1362,7 @@ def do_apply(ctx: Ctx, plan: dict, approve: set, skip: set, summaries: dict, all
         "tool": "agent-cleanup", "version": VERSION, "finished": time.time(), "plan_created": plan["created"],
         "mode": plan["mode"], "home": plan["home"], "disk_before": disk_before, "disk_after": disk(ctx.home),
         "reclaimed": trashed + pruned, "trashed_bytes": trashed, "pruned_bytes": pruned,
-        "trash_dir": str(ctx.trash), "items": plan["items"], "skipped": plan["skipped"],
+        "trash_label": ctx.trash.label, "platform": SYSTEM, "items": plan["items"], "skipped": plan["skipped"],
         "results": [results[it["id"]] for it in plan["items"]], "summaries": summaries,
     }
 
@@ -964,7 +1375,7 @@ def do_restore(log: dict, ids: set) -> list[str]:
         for m in r.get("moves", []):
             src, dst = Path(m["to"]), Path(m["from"])
             if m["to"].startswith("("):
-                msgs.append(f"{r['id']}: restore {dst} from the Trash in Finder (Put Back)")
+                msgs.append(f"{r['id']}: restore {dst} from the Trash / Recycle Bin by hand (Put Back / Restore)")
             elif not src.exists():
                 msgs.append(f"{r['id']}: not in the Trash any more: {src}")
             elif dst.exists():
@@ -972,8 +1383,47 @@ def do_restore(log: dict, ids: set) -> list[str]:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 os.rename(src, dst)
+                if m.get("info"):
+                    try:
+                        os.unlink(m["info"])
+                    except OSError:
+                        pass
                 msgs.append(f"{r['id']}: restored {dst}")
     return msgs
+
+
+def purge_candidates(ctx: Ctx, log: dict) -> list[tuple[str, dict, Path, int]]:
+    """Items a run moved that are still in the Trash, re-verified to really be inside the Trash."""
+    out = []
+    for r in log["results"]:
+        for m in r.get("moves", []):
+            to = m.get("to", "")
+            if not to or to.startswith("("):
+                continue
+            tp = Path(os.path.normpath(os.path.abspath(to)))
+            if not ctx.trash.is_trash_path(tp):
+                continue
+            if not (tp.exists() or tp.is_symlink()):
+                continue
+            out.append((r["id"], m, tp, size_of(tp)))
+    return out
+
+
+def do_purge(cands) -> tuple[int, list[str]]:
+    freed, problems = 0, []
+    for rid, m, tp, sz in cands:
+        try:
+            remove_tree(tp)
+        except OSError as e:
+            problems.append(f"{rid}: could not delete {tp}: {e}")
+            continue
+        if m.get("info"):
+            try:
+                os.unlink(m["info"])
+            except OSError:
+                pass
+        freed += sz
+    return freed, problems
 
 
 # --------------------------------------------------------------------------------------------
@@ -1041,7 +1491,7 @@ footer{margin-top:60px;color:var(--faint);font-size:12.5px;text-align:center;lin
 
 
 def tilde(p: str, home: str) -> str:
-    return "~" + p[len(home):] if p.startswith(home + "/") else p
+    return "~" + p[len(home):] if p.startswith(home + os.sep) else p
 
 
 def dial_svg(frac: float) -> str:
@@ -1082,7 +1532,7 @@ def render_html(data: dict, final: bool, log_path: str | None = None) -> str:
         if not final:
             return ("keep", "needs your OK") if it["needs_confirm"] else ("ok", "will move")
         s = res.get(it["id"], {}).get("status") or "skipped"
-        return {"trashed": ("ok", "moved to Trash"), "pruned": ("ok", "pruned"), "covered": ("ok", "moved with parent"),
+        return {"trashed": ("ok", "deleted" if data.get("emptied") else f"moved to {data.get('trash_label', 'Trash')}"), "pruned": ("ok", "pruned"), "covered": ("ok", "moved with parent"),
                 "kept": ("keep", "kept"), "skipped": ("bad", "skipped"), "failed": ("bad", "failed")}.get(s, ("", s))
 
     ids = {it["id"] for it in items}
@@ -1094,15 +1544,22 @@ def render_html(data: dict, final: bool, log_path: str | None = None) -> str:
         counts: dict[str, int] = {}
         for r in data["results"]:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
+        tl = data.get("trash_label", "Trash")
+        em = data.get("emptied")
         if not amount:
             note = "Nothing was moved this time."
+        elif em:
+            note = (f"The {tl} was emptied, so this space is free on disk now." if em.get("scope") == "all" or
+                    em.get("bytes", 0) >= data["trashed_bytes"] else
+                    f"{human(em.get('bytes', 0))} of it was deleted from the {tl} and is free on disk now.")
         else:
-            note = "Moved to the Trash — empty it to free the space on disk. Anything can be put back until then."
-            if data["pruned_bytes"]:
-                note += f" Includes {human(data['pruned_bytes'])} of Docker build cache, freed straight away."
+            note = f"Moved to the {tl} — empty it to free the space on disk. Anything can be put back until then."
+        if amount and data["pruned_bytes"]:
+            note += f" Includes {human(data['pruned_bytes'])} of Docker build cache, freed straight away."
+        free_fact = (human(em["disk_after"]["free"]), "free on disk now") if em else \
+            (human(data["disk_after"]["free"] + data["trashed_bytes"]), f"free once the {tl} is emptied")
         facts = [(counts.get("trashed", 0) + counts.get("pruned", 0), "cleaned"), (counts.get("kept", 0), "kept"),
-                 (counts.get("skipped", 0) + counts.get("failed", 0), "skipped"),
-                 (human(data["disk_after"]["free"] + data["trashed_bytes"]), "free once the Trash is emptied")]
+                 (counts.get("skipped", 0) + counts.get("failed", 0), "skipped"), free_fact]
         for it in items:
             r = res.get(it["id"], {})
             if r.get("status") in ("trashed", "pruned"):
@@ -1268,7 +1725,17 @@ def main(argv=None):
     r = sub.add_parser("restore", help="move items from an earlier run back out of the Trash")
     r.add_argument("--log", required=True)
     r.add_argument("--id", action="append", default=[])
+    e = sub.add_parser("empty-trash", help="permanently delete what a run moved to the Trash, or empty it all")
+    e.add_argument("--log", help="the run whose items to delete (and whose report to update)")
+    e.add_argument("--all", action="store_true", help="empty the whole Trash / Recycle Bin, not just this run's items")
+    e.add_argument("--check", action="store_true", help="say what would be deleted and whether it is possible; delete nothing")
+    e.add_argument("--yes", action="store_true", help="required: the user chose to empty the Trash")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     def split(vals):
         return {v.strip() for val in vals for v in val.split(",") if v.strip()}
@@ -1281,10 +1748,10 @@ def main(argv=None):
         plan["roots"] = args.root
         plan_path = Path(args.out) if args.out else ctx.state / "plans" / f"{stamp}-{args.mode}.json"
         plan_path.parent.mkdir(parents=True, exist_ok=True)
-        plan_path.write_text(json.dumps(plan, indent=1))
+        plan_path.write_text(json.dumps(plan, indent=1), encoding="utf-8")
         html_path = ctx.state / "reports" / f"{stamp}-{args.mode}-preview.html"
         html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(render_html(plan, final=False))
+        html_path.write_text(render_html(plan, final=False), encoding="utf-8")
         print_plan(plan, plan_path, html_path)
         return 0
 
@@ -1292,7 +1759,7 @@ def main(argv=None):
         if not args.yes and not args.check:
             print("Refusing to move anything: pass --yes only after the user has confirmed the list.", file=sys.stderr)
             return 2
-        plan = json.loads(Path(args.plan).read_text())
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
         if plan.get("tool") != "agent-cleanup":
             print("Not an agent-cleanup plan.", file=sys.stderr)
             return 2
@@ -1302,7 +1769,7 @@ def main(argv=None):
             return 2
         ctx = Ctx(extra_roots=plan.get("roots", []), excludes=plan["excludes"],
                   active_window_h=plan.get("active_window_h", 2.0))
-        summaries = json.loads(Path(args.summaries).read_text()) if args.summaries else {}
+        summaries = json.loads(Path(args.summaries).read_text(encoding="utf-8")) if args.summaries else {}
         mode = args.mode or plan["mode"]
         if MODES.index(mode) > MODES.index(plan["mode"]):
             print(f"The plan was scanned in {plan['mode']} mode; scan again with --mode {mode}.", file=sys.stderr)
@@ -1336,29 +1803,76 @@ def main(argv=None):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         log_path = ctx.state / "logs" / f"{stamp}-{plan['mode']}.json"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(json.dumps(log, indent=1))
         html_path = ctx.state / "reports" / f"{stamp}-{plan['mode']}.html"
         html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(render_html(log, final=True, log_path=str(log_path)))
+        log["report_path"] = str(html_path)
+        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
+        html_path.write_text(render_html(log, final=True, log_path=str(log_path)), encoding="utf-8")
         counts = {}
         for r in log["results"]:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
-        print(f"Reclaimed: {human(log['reclaimed'])}  (in Trash: {human(log['trashed_bytes'])}, "
+        print(f"Reclaimed: {human(log['reclaimed'])}  (in {ctx.trash.label}: {human(log['trashed_bytes'])}, "
               f"docker pruned: {human(log['pruned_bytes'])})")
         print("Results: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
         for r, it in zip(log["results"], log["items"]):
             if r["status"] in ("skipped", "failed"):
                 print(f"  {r['id']} {r['status']}: {r['detail']}")
         print(f"Report: {html_path}\nLog: {log_path}")
-        if not args.no_open and sys.platform == "darwin":
-            run(["open", str(html_path)], timeout=20)
+        if not args.no_open:
+            open_in_browser(html_path)
         return 0
 
     if args.cmd == "restore":
-        log = json.loads(Path(args.log).read_text())
+        log = json.loads(Path(args.log).read_text(encoding="utf-8"))
         for m in do_restore(log, split(args.id)):
             print(m)
         return 0
+
+    if args.cmd == "empty-trash":
+        if not args.log and not args.all:
+            print("Pass --log <run log> (this run's items) and/or --all (the whole Trash).", file=sys.stderr)
+            return 2
+        if not args.check and not args.yes:
+            print("Refusing to delete anything: pass --yes only after the user chose to empty the Trash.", file=sys.stderr)
+            return 2
+        ctx = Ctx()
+        tl = ctx.trash.label
+        log = json.loads(Path(args.log).read_text(encoding="utf-8")) if args.log else None
+        cands = purge_candidates(ctx, log) if log else []
+        ours = sum(c[3] for c in cands)
+        if args.check:
+            if log:
+                print(f"This run: {len(cands)} item(s), {human(ours)} still in the {tl} — can be deleted.")
+            whole = ctx.trash.size_all()
+            note = ctx.trash.empty_all_note()
+            print(f"Whole {tl}: " + (human(whole) if whole is not None else "size unknown (the OS doesn't let it be listed)")
+                  + (f" — {note}" if note else ""))
+            return 0
+        before = disk(ctx.home)["free"]
+        freed, problems = do_purge(cands) if cands else (0, [])
+        scope = "run"
+        ok_msg = ""
+        if args.all:
+            ok, ok_msg = ctx.trash.empty_all()
+            if not ok:
+                print(f"Deleted this run's items ({human(freed)}), but the whole {tl} was not emptied: {ok_msg}")
+                problems.append(ok_msg)
+            else:
+                scope = "all"
+        after = disk(ctx.home)
+        gained = max(0, after["free"] - before)
+        for p in problems:
+            print(f"  ! {p}")
+        print(f"Permanently deleted {human(freed)} of this run's items" + (f"; {ok_msg}" if ok_msg and scope == "all" else ".")
+              + f" Free on disk now: {human(after['free'])} (+{human(gained)}).")
+        if log:
+            log["emptied"] = {"bytes": freed, "scope": scope, "at": time.time(), "disk_after": after, "problems": problems}
+            Path(args.log).write_text(json.dumps(log, indent=1), encoding="utf-8")
+            rp = log.get("report_path")
+            if rp:
+                Path(rp).write_text(render_html(log, final=True, log_path=args.log), encoding="utf-8")
+                print(f"Report updated: {rp}")
+        return 0 if not problems else 1
     return 1
 
 

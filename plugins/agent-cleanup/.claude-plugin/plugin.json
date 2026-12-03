@@ -1,5 +1,5 @@
 {
   "name": "agent-cleanup",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Reclaim disk space from files AI coding agents leave behind (temp folders, worktrees, build output, caches) with safety checks, Trash-based removal and an HTML report."
 }
