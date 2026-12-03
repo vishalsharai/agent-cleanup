@@ -19,7 +19,15 @@ jobs:
           - os: ubuntu-latest
             python: "3.10"
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout only handles SHA-1 repositories; this repo uses SHA-256 object ids,
+      # and a plain clone detects the format from the server.
+      - name: Check out
+        shell: bash
+        run: |
+          git clone --quiet "https://github.com/${{ github.repository }}.git" .
+          git fetch --quiet origin "${{ github.ref }}"
+          git checkout --quiet --detach "${{ github.sha }}" 2>/dev/null || git checkout --quiet --detach FETCH_HEAD
+          git log --oneline -1
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
